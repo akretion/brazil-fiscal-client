@@ -596,3 +596,89 @@ class WrappedResponseCompatTests(TestCase):
         self.assertEqual(wr.response_obj, "parsed")
         self.assertEqual(wr.request_xml, b"<xml/>")
         self.assertEqual(wr.request_obj, "root")
+
+
+class TestSendRaw(TestCase):
+    """send_raw: POST an envelope we must not re-serialize.
+
+    eSocial needs it (the SOAP body is a signed batch), and so does any service
+    whose WSDL declares xs:any for the payload.
+    """
+
+    def _client(self, **kwargs):
+        values = {
+            "ambiente": Tamb.DEV,
+            "versao": "1.1.0",
+            "pkcs12_data": b"fake_cert",
+            "pkcs12_password": "123456",
+            "fake_certificate": True,
+        }
+        values.update(kwargs)
+        return FiscalClient(**values)
+
+    def test_send_raw_posts_the_payload_untouched(self):
+        client = self._client()
+        envelope = (
+            '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">'
+            "<soapenv:Body><eSocial><assinatura>ção</assinatura></eSocial>"
+            "</soapenv:Body></soapenv:Envelope>"
+        )
+        response = mock.Mock(content=b"<resposta/>", status_code=200)
+        with mock.patch(
+            "brazil_fiscal_client.fiscal_client.requests.Session"
+        ) as session_class:
+            session_class.return_value.post.return_value = response
+            result = client.send_raw(
+                "https://webservices.producaorestrita.esocial.gov.br/servicos/x",
+                envelope,
+                action="http://example/action",
+            )
+        self.assertEqual(result, b"<resposta/>")
+        _location, kwargs = (
+            session_class.return_value.post.call_args[0][0],
+            session_class.return_value.post.call_args[1],
+        )
+        # not re-serialized: the accented content survives byte for byte
+        self.assertEqual(kwargs["data"], envelope.encode("utf-8"))
+        self.assertEqual(kwargs["headers"]["SOAPAction"], "http://example/action")
+        self.assertEqual(kwargs["headers"]["Content-Type"], "text/xml; charset=utf-8")
+
+    def test_send_raw_accepts_bytes(self):
+        client = self._client()
+        payload = '<eSocial>ção</eSocial>'.encode()
+        response = mock.Mock(content=b"ok", status_code=200)
+        with mock.patch(
+            "brazil_fiscal_client.fiscal_client.requests.Session"
+        ) as session_class:
+            session_class.return_value.post.return_value = response
+            client.send_raw("https://example.gov.br/svc", payload)
+        kwargs = session_class.return_value.post.call_args[1]
+        self.assertEqual(kwargs["data"], payload)
+        self.assertNotIn("SOAPAction", kwargs["headers"])
+
+    def test_send_raw_mounts_the_pkcs12_adapter(self):
+        client = self._client(fake_certificate=False)
+        with mock.patch(
+            "brazil_fiscal_client.fiscal_client.FiscalClient._session",
+            new_callable=mock.PropertyMock,
+        ) as session_prop, mock.patch(
+            "brazil_fiscal_client.fiscal_client.Pkcs12Adapter"
+        ) as adapter:
+            session = session_prop.return_value
+            client._mount_adapters("https://example.gov.br/svc")
+            mounted = [call[0][0] for call in session.mount.call_args_list]
+        self.assertEqual(mounted, ["https://example.gov.br", "https://example.gov.br"])
+        adapter.assert_called_once()
+
+    def test_fake_certificate_mounts_only_the_retry_adapter(self):
+        client = self._client(fake_certificate=True)
+        with mock.patch(
+            "brazil_fiscal_client.fiscal_client.FiscalClient._session",
+            new_callable=mock.PropertyMock,
+        ) as session_prop, mock.patch(
+            "brazil_fiscal_client.fiscal_client.Pkcs12Adapter"
+        ) as adapter:
+            session = session_prop.return_value
+            client._mount_adapters("https://example.gov.br/svc")
+            self.assertEqual(len(session.mount.call_args_list), 1)
+        adapter.assert_not_called()
