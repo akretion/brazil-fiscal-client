@@ -14,6 +14,7 @@ from enum import Enum
 from importlib import import_module
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter, Retry
@@ -279,20 +280,7 @@ class FiscalClient(Client):
         if self._xsdata_available:
             self.config = Config.from_service(action_class, location=location)
 
-        retries = Retry(  # retry in case of errors
-            total=RETRIES,
-            backoff_factor=BACKOFF_FACTOR,
-            status_forcelist=RETRY_ERRORS,
-        )
-        self._session.mount(server, HTTPAdapter(max_retries=retries))
-        if not self.fake_certificate:
-            self._session.mount(
-                server,
-                Pkcs12Adapter(
-                    pkcs12_data=self.pkcs12_bytes,
-                    pkcs12_password=self.pkcs12_password,
-                ),
-            )
+        self._mount_adapters(server)
         data = self.prepare_payload(
             wrapped_obj,
             placeholder_exp,
@@ -357,6 +345,85 @@ class FiscalClient(Client):
             )
             _logger.error(f"Error: {e}")
             raise
+
+    def _mount_adapters(self, location: str, session: Any = None) -> Any:
+        """Mount the retry and (unless fake) PKCS#12 adapters for a host.
+
+        ``location`` may be a full URL or a ``scheme://host`` pair. Returns the
+        session it mounted on, so a caller without an xsdata config (see
+        ``send_raw``) can pass its own.
+        """
+        session = session if session is not None else self._session
+        parts = urlsplit(location if "://" in location else f"https://{location}")
+        server = f"{parts.scheme}://{parts.netloc}"
+        retries = Retry(  # retry in case of errors
+            total=RETRIES,
+            backoff_factor=BACKOFF_FACTOR,
+            status_forcelist=RETRY_ERRORS,
+        )
+        session.mount(server, HTTPAdapter(max_retries=retries))
+        if not self.fake_certificate:
+            session.mount(
+                server,
+                Pkcs12Adapter(
+                    pkcs12_data=self.pkcs12_bytes,
+                    pkcs12_password=self.pkcs12_password,
+                ),
+            )
+        return session
+
+    def send_raw(
+        self,
+        location: str,
+        payload: str | bytes,
+        action: str | None = None,
+        headers: dict | None = None,
+    ) -> bytes:
+        """POST an already serialized SOAP envelope and return the raw response.
+
+        Use it when the SOAP body must NOT be re-serialized: a signed document
+        (re-rendering it invalidates the signature), a batch envelope built
+        outside xsdata, or a service whose WSDL declares ``xs:any`` for the
+        payload — eSocial is all three. ``send()`` remains the way to go when
+        there is an xsdata request object.
+
+        It does not need an ``action_class``: the session and the PKCS#12
+        adapter are mounted here instead of in ``Config.from_service``.
+
+        Args:
+            location: full URL of the SOAP endpoint.
+            payload: the SOAP envelope, ``str`` or ``bytes`` (sent as UTF-8).
+            action: the SOAPAction of the operation, when the service needs that
+                header (the WSDLs of the Brazilian authorities do).
+            headers: extra headers; the content type is always set.
+
+        Returns:
+            The raw response body, to be parsed by the caller.
+
+        Raises:
+            requests.exceptions.RequestException: transport or HTTP error.
+        """
+        if isinstance(payload, bytes):
+            payload = payload.decode("utf-8")
+        session = requests.Session()
+        session.verify = self.verify_ssl
+        self._mount_adapters(location, session=session)
+        # prepare_headers() goes through the xsdata Client, which needs a
+        # Config: send_raw has none, so build the headers here.
+        prepared = {"Content-Type": "text/xml; charset=utf-8", **(headers or {})}
+        if action:
+            prepared["SOAPAction"] = action
+        _logger.debug("Sending raw SOAP request to %s (action=%s)", location, action)
+        response = session.post(
+            location,
+            data=payload.encode("utf-8"),
+            headers=prepared,
+            # self.timeout only exists in the lightweight (no xsdata) mode, where
+            # the timeout lives on the transport instead
+            timeout=getattr(self, "timeout", TIMEOUT),
+        )
+        response.raise_for_status()
+        return response.content
 
     def prepare_headers(self, headers: dict) -> dict:
         """Prepare request headers.
